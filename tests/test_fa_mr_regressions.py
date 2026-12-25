@@ -168,6 +168,65 @@ def test_backward_head_dim_tails(fa, rng, dim, dtype, varlen):
         compare(result, ref, name)
 
 
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("kv_heads", [4, 1], ids=["mha", "gqa"])
+@pytest.mark.parametrize("causal", [False, True])
+def test_varlen_bwd_d40_preserves_inputs(rng, dtype, kv_heads, causal):
+    # D40 uses the D64 kernel's guarded stores. Exercise both a full tile and a tail.
+    _check_varlen_bwd(rng, dtype, kv_heads, causal, 40, 40)
+
+
+@pytest.mark.parametrize("dim,dim_v", [(64, 24), (64, 80), (83, 1), (17, 195), (191, 82), (192, 128)])
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("kv_heads", [4, 1], ids=["mha", "gqa"])
+@pytest.mark.parametrize("causal", [False, True])
+def test_varlen_bwd_mixed_dims(rng, dtype, kv_heads, causal, dim, dim_v):
+    _check_varlen_bwd(rng, dtype, kv_heads, causal, dim, dim_v)
+
+
+def _check_varlen_bwd(rng, dtype, kv_heads, causal, dim, dim_v):
+    import flash_attn_2_cuda
+
+    lengths = (129, 63)
+    cu = torch.tensor([0, *lengths], device="cuda").cumsum(0, dtype=torch.int32)
+    inputs = [sample(rng, sum(lengths), heads, width, dtype=dtype)
+              for heads, width in ((4, dim), (kv_heads, dim), (kv_heads, dim_v))]
+    refs = [x.float().requires_grad_() for x in inputs]
+    scale = dim ** -0.5
+    outputs, lses = [], []
+    for q, k, v in zip(*(x.split(lengths) for x in refs)):
+        q, k, v = (x.transpose(0, 1) for x in (q, k, v))
+        k, v = (x.repeat_interleave(4 // kv_heads, dim=0) for x in (k, v))
+        scores = (q @ k.transpose(1, 2)) * scale
+        if causal:
+            scores = scores.masked_fill(torch.ones_like(scores, dtype=torch.bool).triu(1), -torch.inf)
+        lses.append(scores.logsumexp(-1))
+        outputs.append((scores.softmax(-1) @ v).transpose(0, 1))
+
+    out = torch.cat(outputs)
+    grad = sample(rng, *out.shape, dtype=dtype)
+    expected = torch.autograd.grad(out, refs, grad.float())
+    # Match _pad_varlen_bwd. The binding receives the original, unpadded dout.
+    def pad(x):
+        return torch.nn.functional.pad(x, (0, -x.size(-1) % 8)) if x.size(-1) % 8 else x
+
+    padded = [pad(x) for x in inputs]
+    storage = [x.new_full((x.numel() + 256,), 37) for x in padded]
+    actual = [buf[:-256].view_as(x).fill_(float("nan")) for buf, x in zip(storage, padded)]
+    returned = flash_attn_2_cuda.varlen_bwd(
+        grad, *padded, pad(out.detach().to(dtype)), torch.cat(lses, dim=1).detach(), *actual,
+        cu, cu, None, max(lengths), max(lengths), 0.0, scale, False, causal,
+        -1, -1, 0.0, False, None, None,
+    )
+    for name, x, ref in zip(("Q", "K", "V"), padded, refs):
+        assert torch.equal(x, pad(ref.detach().to(dtype))), f"varlen_bwd modified {name}"
+    for name, buf, result, ref, ret in zip(("dQ", "dK", "dV"), storage, actual, expected, returned):
+        assert (buf[-256:] == 37).all(), f"varlen_bwd overran {name}"
+        assert ret.data_ptr() == result.data_ptr()
+        assert ret.size(-1) == (dim_v if name == "dV" else result.size(-1))
+        compare(result[..., :ref.size(-1)], ref, name)
+
+
 @pytest.mark.parametrize("length,heads", [(8191, 16), (8192, 15), (8192, 16), (8193, 16)])
 @torch.no_grad()
 def test_mr346_long_key_padding(fa, rng, length, heads):

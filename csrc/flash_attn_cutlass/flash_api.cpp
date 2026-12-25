@@ -2028,7 +2028,7 @@ mha_varlen_bwd(const at::Tensor &dout,  // total_q x num_heads, x head_size
     const int total_q = sizes[0];
     const int batch_size = cu_seqlens_q.numel() - 1;
     const int num_heads = sizes[1];
-    const int head_size_og = dout.size(2);
+    const int dout_size = dout.size(2);
     const int head_size = sizes[2];
     const int head_size_value = v.size(2);
     const int total_k = k.size(0);
@@ -2044,12 +2044,10 @@ mha_varlen_bwd(const at::Tensor &dout,  // total_q x num_heads, x head_size
     if (softcap > 0.f) { TORCH_CHECK(p_dropout == 0.f, "Softcapping does not support dropout for now"); }
 
     auto round_multiple = [](int x, int m) { return (x + m - 1) / m * m; };
-    const int head_size_rounded = round_multiple(head_size, 32);
-    const int head_size_value_rounded = round_multiple(head_size_value, 32);
     const int seqlen_q_rounded = round_multiple(max_seqlen_q, 128);
     const int seqlen_k_rounded = round_multiple(max_seqlen_k, 128);
 
-    TORCH_CHECK(head_size_value == round_multiple(head_size_og, 8), "head_size_value must be head_size_og rounded to a multiple of 8");
+    TORCH_CHECK(head_size_value == round_multiple(dout_size, 8), "head_size_value must be dout_size rounded to a multiple of 8");
 
     if (window_size_left >= max_seqlen_k) { window_size_left = -1; }
     if (window_size_right >= max_seqlen_k) { window_size_right = -1; }
@@ -2058,7 +2056,7 @@ mha_varlen_bwd(const at::Tensor &dout,  // total_q x num_heads, x head_size
     CHECK_SHAPE(k, total_k, num_heads_k, head_size);
     CHECK_SHAPE(v, total_k, num_heads_k, head_size_value);
     CHECK_SHAPE(out, total_q, num_heads, head_size_value);
-    CHECK_SHAPE(dout, total_q, num_heads, head_size_og);
+    CHECK_SHAPE(dout, total_q, num_heads, dout_size);
     CHECK_SHAPE(cu_seqlens_q, batch_size + 1);
     CHECK_SHAPE(cu_seqlens_k, batch_size + 1);
 
@@ -2140,12 +2138,20 @@ mha_varlen_bwd(const at::Tensor &dout,  // total_q x num_heads, x head_size
         dv = torch::empty_like(v);
     }
 
-    at::Tensor dout_padded;
-    if (head_size_og % 8 != 0) {
-        dout_padded = torch::nn::functional::pad(dout, torch::nn::functional::PadFuncOptions({0, 8 - head_size_og % 8}));
-    } else {
-        dout_padded = dout;
-    }
+    // Generic backward kernels use a single width for Q/K and V/O. Only the
+    // 192/128 MLA specialization has separate widths. Keep the original scale.
+    const bool use_mla = head_size == 192 && head_size_value == 128;
+    const int kernel_d = round_multiple(std::max(head_size, head_size_value), 8);
+    const int kernel_dv = use_mla ? head_size_value : kernel_d;
+    const int head_size_rounded = round_multiple(kernel_d, 32);
+    auto pad_to = [](const at::Tensor &x, int width) {
+        return x.size(-1) == width ? x : at::pad(x, {0, width - x.size(-1)});
+    };
+    auto q_padded = pad_to(q, kernel_d);
+    auto k_padded = pad_to(k, kernel_d);
+    auto v_padded = pad_to(v, kernel_dv);
+    auto out_padded = pad_to(out, kernel_dv);
+    auto dout_padded = pad_to(dout, kernel_dv);
 
     // bool loop = max_seqlen_k > blocksize_c;
     // TODO: change later, for now set to true for simplicity
@@ -2176,17 +2182,15 @@ mha_varlen_bwd(const at::Tensor &dout,  // total_q x num_heads, x head_size
         }
     }
 
-    at::Tensor dk_expanded, dv_expanded;
-    if (num_heads_k != num_heads) {  // MQA / GQA
-        dk_expanded = torch::empty({total_k, num_heads, head_size}, opts);
-        dv_expanded = torch::empty({total_k, num_heads, head_size_value}, opts);
-    } else {
-        dk_expanded = dk;
-        dv_expanded = dv;
-    }
+    const bool grouped = num_heads_k != num_heads;
+    auto dq_padded = kernel_d == head_size ? dq : torch::empty_like(q_padded);
+    auto dk_expanded = grouped || kernel_d != head_size
+        ? torch::empty({total_k, num_heads, kernel_d}, opts) : dk;
+    auto dv_expanded = grouped || kernel_dv != head_size_value
+        ? torch::empty({total_k, num_heads, kernel_dv}, opts) : dv;
 
     if( zero_tensors ) {
-        dq.zero_();
+        dq_padded.zero_();
         dk_expanded.zero_();
         dv_expanded.zero_();
         softmax_d.zero_();
@@ -2199,9 +2203,9 @@ mha_varlen_bwd(const at::Tensor &dout,  // total_q x num_heads, x head_size
                      max_seqlen_q, max_seqlen_k,
                      seqlen_q_rounded, seqlen_k_rounded,
                      num_heads, num_heads_k,
-                     head_size, head_size_rounded,
-                     q, k, v, out,
-                     dout_padded, dq, dk_expanded, dv_expanded,
+                     kernel_d, head_size_rounded,
+                     q_padded, k_padded, v_padded, out_padded,
+                     dout_padded, dq_padded, dk_expanded, dv_expanded,
                      cu_seqlens_q.data_ptr(),
                      cu_seqlens_k.data_ptr(),
                      loop ? dq_accum.data_ptr() : nullptr,
@@ -2216,8 +2220,8 @@ mha_varlen_bwd(const at::Tensor &dout,  // total_q x num_heads, x head_size
                      softcap,
                      deterministic,
                      /*unpadded_lse*/true, false,
-                     head_size_value,
-                     head_size_value_rounded);
+                     kernel_dv,
+                     round_multiple(kernel_dv, 32));
     params.dq_accum_split_stride = !loop || !deterministic ? 0 : dq_accum.stride(0);
     params.total_q = total_q;
 
@@ -2251,15 +2255,22 @@ mha_varlen_bwd(const at::Tensor &dout,  // total_q x num_heads, x head_size
         softmax_d.zero_();
     }
 
-    // For MQA/GQA we need to sum dK and dV across the groups
-    if (num_heads_k != num_heads) {
-        at::sum_out(dk, at::reshape(dk_expanded, {total_k, num_heads_k, num_heads / num_heads_k, head_size}), {2});
-        at::sum_out(dv, at::reshape(dv_expanded, {total_k, num_heads_k, num_heads / num_heads_k, head_size_value}), {2});
+    if (kernel_d != head_size) {
+        dq.copy_(dq_padded.narrow(-1, 0, head_size));
     }
-    if (head_size_og % 8 != 0) {
-        dq = dq.index({"...", torch::indexing::Slice(torch::indexing::None, head_size_og)});
-        dk = dk.index({"...", torch::indexing::Slice(torch::indexing::None, head_size_og)});
-        dv = dv.index({"...", torch::indexing::Slice(torch::indexing::None, head_size_value)});
+    // Drop padding before reducing GQA heads or copying to caller-owned buffers.
+    auto store_kv_grad = [&](at::Tensor &dst, const at::Tensor &expanded) {
+        if (grouped) {
+            auto heads = expanded.view({total_k, num_heads_k, num_heads / num_heads_k, expanded.size(-1)});
+            at::sum_out(dst, heads.narrow(-1, 0, dst.size(-1)), {2});
+        } else if (expanded.size(-1) != dst.size(-1)) {
+            dst.copy_(expanded.narrow(-1, 0, dst.size(-1)));
+        }
+    };
+    store_kv_grad(dk, dk_expanded);
+    store_kv_grad(dv, dv_expanded);
+    if (dout_size != head_size_value) {
+        dv = dv.narrow(-1, 0, dout_size);
     }
 
     return { dq, dk, dv, softmax_d };
