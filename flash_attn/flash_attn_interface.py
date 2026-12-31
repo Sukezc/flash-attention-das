@@ -437,13 +437,11 @@ def _flash_attn_varlen_backward_fake(
     rng_state: Optional[torch.Tensor] = None,
     zero_tensors: bool = False,
 ) -> torch.Tensor:
-    batch_size = cu_seqlens_q.numel() - 1
-    total_q, num_heads, _ = q.shape
-    return torch.empty(
-        (num_heads, total_q + 128 * batch_size),
-        device=q.device,
-        dtype=torch.float32,
+    shape = flash_attn_cuda.varlen_bwd_output_shape(
+        q, k, v, cu_seqlens_q, max_seqlen_q, max_seqlen_k, dropout_p, causal,
+        window_size_left, window_size_right, softcap, alibi_slopes,
     )
+    return torch.empty(shape, device=q.device, dtype=torch.float32)
 
 
 if torch.__version__ >= "2.4.0":
